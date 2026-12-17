@@ -2,9 +2,11 @@
 
 A CMS-style backend for a migrated site: pages, news and legacy user records, with controller-only batch imports and paginated public reads. It follows `writing-motoko` (types, mixins, composition root, migration chain).
 
-This example covers imports and public reads. It does not provide a complete editor/admin interface or replace platform plugins. Implement or retain the owner-agreed live workflows separately, then test their behavior: editing and publishing, form submissions, calculations, permissions and integrations where required. Successful imports and public reads alone do not establish that those workflows have migrated.
+Covers imports and public reads only. Implement or retain agreed workflows and separately verify editing, publishing, forms, calculations, permissions and integrations.
 
-Tested end to end by `tests/test-backend.sh` (moc 1.14.0, core 2.6.2, icp-cli 1.7.0): imports and re-imports, refused non-controller imports, hidden unpublished rows, pagination, Unicode, an upgrade with data in place, forms, search, timers and read-back.
+The example targets moc 1.14.0 and core 2.6.2. Run the existing backend tests on an isolated local network before use. Check imports, rejected callers, hidden rows, upgrades, timers, forms and search. Compile checks alone cannot verify those behaviors.
+
+Validate unique page IDs and final slugs across the full dataset before importing. Keep the target private until every expected route resolves to its intended page, including renamed or swapped slugs. Reconcile deletions separately because an upsert does not remove missing rows.
 
 ## Layout
 
@@ -137,6 +139,11 @@ module {
     legacyId : ?Nat;
   };
   public type SubmissionRow = Submission;
+  public type InboxImportError = {
+    #notController;
+    #batchTooLarge : { max : Nat; got : Nat };
+    #submissionConflict : Nat;
+  };
   public type ContactInput = { name : Text; email : Text; subject : Text; message : Text };
   public type ReportInput = { name : Text; email : Text; issueType : Text; location : Text; message : Text };
   public type FormError = { #invalid : Text; #busy };
@@ -152,7 +159,7 @@ module {
 };
 ```
 
-**Adapting the types.** `Nat` legacy keys and one WordPress `role` variant are example shapes. Keep the source's real key types and relationships (UUIDs need `Text` keys throughout rows, state, migration and method signatures) and its custom or multiple roles and capabilities; never force other platforms onto WordPress roles. Add the columns your site needs. Before the first deploy, keep each record type in `migrations/20261021_000000.mo` identical to `types.mo` (otherwise `M0170`). After go-live, change state only through a new migration (`migrating-motoko-actors`). Public method types are the canister's interface and `icp deploy` refuses a breaking change without `--yes`, so imports take their own row types (`PageRow`, `NewsRow`, `LegacyUserRow`): when `Page` gains a field, leave `PageRow` as the batch files are and fill the field in `importPages` (tested: adding `views : Nat` through a migration kept all data, and old batch files still loaded).
+**Adapting types.** Preserve source keys (UUIDs need `Text` throughout), relationships, columns, roles and capabilities. `Nat` and a single WordPress role are examples. Initially match record types in `migrations/20261021_000000.mo` and `types.mo` to avoid `M0170`. Later use a new migration (`migrating-motoko-actors`). Preserve the public Candid interface. Keep `PageRow`, `NewsRow` and `LegacyUserRow` compatible with old batches. For example, add `views : Nat` to stored pages via migration and initialize it in `importPages`, keeping `PageRow` unchanged.
 
 ## src/backend/mixins/Import.mo
 
@@ -182,7 +189,7 @@ mixin (
     switch (rejectImport(caller, rows.size())) { case (?e) { return #err(e) }; case null {} };
     for (row in rows.values()) {
       switch (pages.get(row.legacyId)) {
-        case (?old) { if (old.slug != row.slug) { pageSlugs.remove(old.slug) } };
+        case (?old) { if (old.slug != row.slug and pageSlugs.get(old.slug) == ?(row.legacyId)) { pageSlugs.remove(old.slug) } };
         case null {};
       };
       pages.add(row.legacyId, row);
@@ -313,7 +320,7 @@ module {
 
 ## Scheduled jobs (replacing cron)
 
-The `jobs` record is a stable field, so introducing it needs a migration supplying `{ var timerId = 0; var runs = 0 }`. Call `startJobs` after every deploy: timers never survive an upgrade (the stable run counter does), and it cancels the previous timer first, so repeated calls never stack. Keep the `Principal` import: `caller.isController()` needs it.
+Migrate stable `jobs` with `{ var timerId = 0; var runs = 0 }`. After each deploy call `startJobs`. The count survives upgrades, timers expire and repeated starts cancel the prior timer. Keep `Principal` for `caller.isController()`.
 
 ```motoko
 import Timer "mo:core/Timer";
@@ -345,7 +352,7 @@ icp canister call backend importCounts '()' --query
 For the non-controller import check, use an identity that is not a controller: some local setups make `anonymous` one (SKILL.md, silent failure 18).
 ## Forms, a staff inbox and site search
 
-Tested on mainnet, Flamingo import included; `types.mo` and `main.mo` above declare the state.
+Use one site. Check all submission IDs for uniqueness and copy each to `id` and `legacyId`. Keep the target offline and freeze staff edits during replay to preserve handled status. Resolve conflicts before retrying. Check Candid compatibility before adding the inbox error variant to existing deployments.
 
 Visitors are anonymous, so the rate limit is global; validation is in the canister; only controllers grant staff access. Constants in a mixin are stable state and cannot have initializers under enhanced migration (`M0250`): keep them in `types.mo`.
 
@@ -384,6 +391,7 @@ mixin (
     true
   };
   func store(kind : { #contact; #report }, name : Text, email : Text, subject : Text, location : ?Text, message : Text) : Nat {
+    while (submissions.get(formState.nextId) != null) { formState.nextId += 1 };
     let id = formState.nextId;
     formState.nextId += 1;
     submissions.add(id, { id; kind; name; email; subject; location; message; createdAt = Time.now(); handled = false; legacyId = null });
@@ -438,11 +446,25 @@ mixin (
     #ok
   };
 
-  /// Flamingo import: controllers only; re-runs replace.
-  public shared ({ caller }) func importSubmissions(rows : [Types.SubmissionRow]) : async Result.Result<Nat, Types.ImportError> {
+  /// Validate the entire batch before updating an existing inbox.
+  public shared ({ caller }) func importSubmissions(rows : [Types.SubmissionRow]) : async Result.Result<Nat, Types.InboxImportError> {
     if (not caller.isController()) return #err(#notController);
     if (rows.size() > Types.maxImportBatch) return #err(#batchTooLarge({ max = Types.maxImportBatch; got = rows.size() }));
-    for (r in rows.values()) submissions.add(r.id, r);
+    let seen = Set.empty<Nat>();
+    for (r in rows.values()) {
+      if (r.legacyId != ?(r.id) or seen.contains(r.id)) return #err(#submissionConflict(r.id));
+      seen.add(r.id);
+      switch (submissions.get(r.id)) {
+        case (?existing) {
+          if (existing.legacyId != r.legacyId) return #err(#submissionConflict(r.id));
+        };
+        case null {};
+      };
+    };
+    for (r in rows.values()) {
+      submissions.add(r.id, r);
+      formState.nextId := Nat.max(formState.nextId, r.id + 1);
+    };
     #ok(rows.size())
   };
 };

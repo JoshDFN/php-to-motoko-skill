@@ -7,10 +7,12 @@ P="$WORK/backend"; project_from_docs "$P"
 
 section "type-checks and compiles"
 (cd "$P" && timeout 600 mops install >/dev/null 2>&1 && timeout 600 mops check > "$WORK/mops-check.log" 2>&1) && ok "mops check (pinned toolchain)" || { fail "mops check"; cat "$WORK/mops-check.log"; }
-if command -v moc >/dev/null 2>&1; then
-  core=$(ls -d "$P"/.mops/core@*/src | head -1)
-  (cd "$P/src/backend" && moc --package core "$core" --enhanced-migration=migrations -c main.mo -o "$WORK/main.wasm" >/dev/null 2>&1) && ok "compiles with $(moc --version | head -1)" || fail "moc compile"
-fi
+# Use the same compiler and persistence setting as the example's mops.toml.
+compiler=$(cd "$P" && mops toolchain bin moc)
+core=("$P"/.mops/core@*/src)
+(cd "$P/src/backend" && "$compiler" --package core "${core[0]}" --default-persistent-actors \
+  --enhanced-migration=migrations -c main.mo -o "$WORK/main.wasm") \
+  && ok "compiles with $("$compiler" --version | head -1)" || fail "moc compile"
 
 section "deploy, import the fixture, reconcile"
 mkdir -p "$P/export" && cp "$FIXTURES"/export/*.jsonl "$P/export/" && convert_exports "$P"
@@ -40,7 +42,8 @@ section "scheduled jobs (the timer snippet)"
 python3 - "$P" <<'PY'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1]); m = (p / "src/backend/main.mo").read_text()
-m = m.replace('import Map "mo:core/Map";', 'import Map "mo:core/Map";\nimport Timer "mo:core/Timer";\nimport Principal "mo:core/Principal";', 1)
+# The documented main actor already imports Principal for its staff allowlist.
+m = 'import Timer "mo:core/Timer";\n' + m
 m = m.replace("  let legacyUsers : Map.Map<Nat, Types.LegacyUser>;\n", """  let legacyUsers : Map.Map<Nat, Types.LegacyUser>;
   let jobs : { var timerId : Nat; var runs : Nat };
   func nightly() : async () { jobs.runs += 1 };
@@ -70,12 +73,13 @@ python3 - "$P" <<'PY'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1]); t = p / "src/backend/types.mo"; s = t.read_text()
 s = s.replace("    updatedAt : Int; // nanoseconds since 1970-01-01 UTC, the same unit as Time.now()\n", "    updatedAt : Int; // nanoseconds since 1970-01-01 UTC, the same unit as Time.now()\n    views : Nat;\n", 1)
-# PageRow stays the old shape; the import fills the new field
-s = s.replace("  public type PageRow = Page;", "  public type PageRow = { legacyId : Nat; slug : Text; title : Text; bodyHtml : Text; published : Bool; updatedAt : Int };", 1); t.write_text(s)
+# PageRow is already an independent record. Only the stored Page gains views.
+t.write_text(s)
 i = p / "src/backend/mixins/Import.mo"; m = i.read_text()
 m = m.replace("pages.add(row.legacyId, row);", "pages.add(row.legacyId, { row with views = 0 });", 1); i.write_text(m)
 roles = "{ #administrator; #editor; #author; #contributor; #subscriber }"
-(p / "src/backend/migrations/20261021_120000.mo").write_text(f'''import Map "mo:core/Map";
+# Append after the documented 20261022 inbox migration in the prior stable signature.
+(p / "src/backend/migrations/20261023_000000.mo").write_text(f'''import Map "mo:core/Map";
 module {{
   type OldPage = {{ legacyId : Nat; slug : Text; title : Text; bodyHtml : Text; published : Bool; updatedAt : Int }};
   type NewPage = {{ legacyId : Nat; slug : Text; title : Text; bodyHtml : Text; published : Bool; updatedAt : Int; views : Nat }};

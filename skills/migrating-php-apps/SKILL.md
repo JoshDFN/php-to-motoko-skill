@@ -25,7 +25,7 @@ Domain: custom-domains        No PHP runtime, web server, database server or OS 
 
 The static-site canister certifies a **finite set of files** ahead of time: build pages ahead of time or render them in the browser from backend data. For request-time Motoko HTTP (certified queries or query-to-update), see [`references/delivery.md`](references/delivery.md). Read its integrity constraints before considering certification opt-outs.
 
-Load these skills for the details this one delegates: `writing-motoko` (all Motoko code), `migrating-motoko-actors` (state changes after go-live), `mops-cli`, `icp-cli`, `static-site`, `internet-identity`, `canister-security`, `https-outcalls`, `custom-domains`, `cycles-management`; and when relevant `multi-canister` (data beyond one canister), `vetkeys` / `encrypted-maps` (data that must stay confidential), `deploy-to-cloud-engine` and `cloud-engine-canisters` (organization-owned capacity).
+Load these skills for the details this one delegates: `writing-motoko` (all Motoko code), `migrating-motoko-actors` (state changes after go-live), `mops-cli`, `icp-cli`, `static-site`, `user-sign-in`, `user-attributes`, `canister-security`, `https-outcalls`, `custom-domains`, `cycles-management`; and when relevant `multi-canister` (data beyond one canister), `vetkeys` / `encrypted-maps` (data that must stay confidential), `deploy-to-cloud-engine` and `cloud-engine-canisters` (organization-owned capacity).
 
 ## Prerequisites
 
@@ -35,7 +35,7 @@ Load these skills for the details this one delegates: `writing-motoko` (all Moto
 
 ## Ground Rules
 
-1. **The old site keeps running, patched, until cutover.** Work from copies. Nothing in the old system changes before the write freeze in Phase 6.
+1. **Work from an isolated, trusted copy.** The operator keeps the old site patched throughout the migration and rollback window. Disable outgoing messages and scheduled jobs on the copy before starting framework tools. If compromise is suspected, stop and escalate to the incident owner before loading application code or trusting exports.
 2. **Track every feature in a feature map** and update it as you go. One row per route, form, job, integration, role and table:
 
     | Feature | Where in PHP | New home | Status | Evidence |
@@ -58,6 +58,8 @@ bash php-inventory.sh > inventory.md
 It reports the platform, entry points, `.htaccess` rewrite rules, code using sessions, logins, forms, uploads, email, outbound HTTP, shell commands, image/PDF libraries and the database, plus SQL tables, scheduled jobs, upload sizes, and configuration secret **names**, never values.
 
 Then collect what the script cannot see:
+
+- **Runtime and patch ownership.** Record PHP builds for web requests, CLI and workers, plus installed and locked dependency versions, plugins, enabled APIs and support status. Check maintainer and distribution fixes, including backports. Name the operator responsible for each retained service. Recheck after patching.
 
 - **Row counts and sizes**, for reconciliation and capacity planning (MySQL/MariaDB):
 
@@ -125,7 +127,7 @@ Backend rules, each for a reason:
 1. **Preserve legacy identifiers and relationships deliberately.** Use the source's numeric, text/UUID or composite keys; the example uses `Nat`. Old URLs, foreign keys and safe re-imports depend on a consistent mapping.
 2. **Import methods are controller-only** (`caller.isController()`: the identity that deploys), **cap the batch size**, and **upsert**, so a failed run can simply be repeated.
 3. **Read methods paginate.** A response over 2 MB traps; never return a whole table.
-4. **Every public update method checks its caller** and rejects the anonymous principal where sign-in is required (`canister-security`).
+4. **Check access on reads and writes.** Enforce the caller’s permissions on sensitive queries, updates, exports, records and fields. Test anonymous, wrong-role and signed-out requests, including cached responses. Never place restricted content in public static files or search results (`canister-security`).
 5. **Map column types deliberately:** money as `Nat` in minor units, never `Float`; time as `Int` nanoseconds since 1970 UTC (the unit of `Time.now()`); nullable columns as `?T`; `ENUM` as a variant.
 6. **Stable fields have no initializers**: the first migration file supplies them (`migrating-motoko-actors`). After go-live, every state change goes through that skill; keep import row types separate from stored types, or `icp deploy` refuses the changed method signature (see the example).
 7. **Scheduled jobs:** a controller-only `startJobs()` cancels the previous timer, then arms `Timer.recurringTimer<system>`; call it after every deploy.
@@ -136,53 +138,36 @@ Frontend rules:
 2. **Renamed paths get exact `_redirects` rules generated from the export.** There are no `:splat` captures.
 3. **Query-string URLs (`index.php?page=…`, `news.php?id=…`) cannot be matched by `_redirects`**, which ignores the query string. Rewrite the script path (`/index.php  /legacy.html  200`) to a small page whose script maps the parameters to new paths. Generator and page: [`references/old-urls.md`](references/old-urls.md).
 4. **Add `_headers`.** The static-site canister sends no default security headers (`static-site`).
-5. **Call the backend through generated bindings** (`@icp-sdk/bindgen`, see `icp-cli`): canister id and root key come from the `ic_env` cookie, never a hard-coded host; `opt T` arrives as `T | null`. Sign in with Internet Identity (`internet-identity`) where a method needs a caller.
+5. **Call the backend through generated bindings** (`@icp-sdk/bindgen`, see `icp-cli`): canister id and root key come from the `ic_env` cookie, never a hard-coded host; `opt T` arrives as `T | null`. Sign in with Internet Identity (`user-sign-in`) where a method needs a caller.
 
 ## Phase 4: Move the Data
 
 Full commands and the converter are in [`references/data-import.md`](references/data-import.md). The sequence:
 
 1. **Back up** the old database (`mysqldump --single-transaction`); this copy is never modified.
-2. **Export each table as JSON lines**, one object per row, with the columns already renamed to the Motoko field names:
+2. **Export one JSON object per row** in UTF-8 and UTC. Use the table queries in the guide above and match each field to its Motoko name.
+3. **Convert in a fresh private directory.** Adapt the guide’s conversion block to every approved table and type. Require a fresh `batches/.complete` and verify file and row counts.
+4. **Rehearse locally** with the guide’s `import_batches.py`. It stops on CLI failures, rejected batches and unexpected replies. Confirm target and controller first. Require explicit approval for production data or targets.
 
     ```bash
-    mysql --default-character-set=utf8mb4 --batch --raw --skip-column-names -e "
-      SET time_zone = '+00:00';
-      SELECT JSON_OBJECT('legacyId', id, 'slug', slug, 'title', title, 'bodyHtml', body,
-                         'published', published, 'updatedAt', UNIX_TIMESTAMP(updated_at))
-      FROM pages ORDER BY id;" > export/pages.jsonl
-    ```
-
-3. **Convert to Candid batch files** with the stdlib-only `jsonl_to_candid.py` (field types `nat`, `int`, `text`, `bool`, `time`, `variant`, `opt:<type>`):
-
-    ```bash
-    python3 jsonl_to_candid.py export/pages.jsonl batches/pages \
-      legacyId:nat slug:text title:text bodyHtml:text published:bool updatedAt:time
-    ```
-
-4. **Import**, stopping at the first failure (re-running is safe because imports upsert):
-
-    ```bash
-    for f in batches/pages-*.did; do
-      icp canister call backend importPages --args-file "$f" -e ic || { echo "failed at $f"; break; }
-    done
+    MIGRATION_ENV=local python3 import_batches.py
     ```
 
 5. **Reconcile every record, not counts** (counts hide empty bodies): read everything back through the controller-only export (`references/backend-example.md`); compare every field with the source export and every file's SHA-256 with the frontend's `get_asset_details`. Done means zero differences.
-6. **Snapshot** the populated backend before anything risky: `icp canister stop backend -e ic && icp canister snapshot create backend -e ic && icp canister start backend -e ic`.
+6. **Snapshot** the verified backend before risky changes. Follow the approved environment’s recovery procedure. Confirm the service restarts and verify the snapshot before relying on it.
 
 ## Phase 5: Users and Sign-In
 
 - **Do not import password hashes.** Internet Identity cannot use them, and canister memory on standard application subnets is readable by node operators. Import identity data only (legacy id, email, display name, role).
-- **Decide the final domain before real users sign in.** Internet Identity derives a different principal per origin. It treats `ic0.app`, `icp0.io` and `icp.net` as one origin, but a custom domain is a different one, and so is the external host in target B. Moving origins later needs `derivationOrigin` (`internet-identity`).
-- **Link legacy accounts only with verified proof**, never an email the user merely typed: either the Internet Identity `verified_email` attribute matches the imported address (not `email`, which II does not verify; SSO emails only for domains you list), or a one-time code shown on the old site while both run. See `internet-identity` for attribute verification in the backend.
+- **Decide the final domain before real users sign in.** Internet Identity derives a different principal per origin. It treats `ic0.app`, `icp0.io` and `icp.net` as one origin, but a custom domain is a different one, and so is the external host in target B. Moving origins later needs `derivationOrigin` (`user-sign-in`).
+- **Link legacy accounts only with verified proof.** Verify the caller and attribute bundle on the backend (`user-attributes`). Require a unique imported match for `verified_email`, or a single-use code bound to an authenticated session on the old site. An ordinary `email` claim is insufficient. Organization SSO omits `verified_email`. Use a separately approved domain-scoped policy or the legacy proof flow. Stop on ambiguous or already-linked accounts.
 - **Staff and editors:** organization SSO through Internet Identity (`ssoDomain`), or an explicit principal allowlist that only controllers can change.
 
 ## Phase 6: Cut Over
 
 1. Deploy to the chosen network, subnet or engine; fund it (`cycles-management`, `buy-cycles`). Commit `.icp/data/mappings/ic.ids.json`: it holds the canister IDs.
 2. Run the new site side by side at `https://<frontend-id>.icp.net`. To keep a preview private, use the static-site access protection.
-3. With the owner's go-ahead, **freeze writes** on the old site (maintenance or read-only mode), re-run the export and import (a full re-run is safe; or only rows changed since the last export), and reconcile again until zero differences (messages and edits from the migration window are the usual loss).
+3. With the owner’s approval, **freeze writes** on the old site, repeat the export and checked import, then reconcile again. Include deletions, renamed URLs, messages and edits during the migration window. Upserts alone cannot remove records deleted from the source.
 4. Snapshot the backend.
 5. Add `.well-known/ic-domains` to the frontend `dir`, register the domain (`custom-domains`), then, with the owner's go-ahead, switch DNS.
 6. **Verify live on the real domain:** every journey in the feature map, sign-in, forms, uploads, old URLs (pretty paths, renamed paths, query-string URLs), the 404 page, and an upgrade of the backend with production data in place.
@@ -216,7 +201,7 @@ Deliver: live URLs; canister IDs with network and subnet or engine; source locat
 9. **Changing the sign-in origin after launch.** Users get new principals on a new origin and lose access to their data unless `derivationOrigin` is configured.
 10. **Wrong time zone on `DATETIME`.** `UNIX_TIMESTAMP()` reads a `DATETIME` in the session time zone. Set `SET time_zone` to the zone the PHP app wrote in (`date.timezone`, `date_default_timezone_set`); `TIMESTAMP` columns are stored in UTC and need no adjustment.
 11. **Double-encoded text.** Older MySQL sites often hold UTF-8 bytes in `latin1` columns; exports then show `Ã©` for `é`. Detect it on spot-checks and fix it in the export query (see `references/data-import.md`), never in the canister afterwards.
-12. **Serialized PHP in columns** (`a:2:{…}` in WordPress `wp_options` and `wp_postmeta`, many plugin tables). Decode during export with the PHP CLI; do not import the raw strings.
+12. **Serialized PHP in columns** such as WordPress options or plugin metadata. Preserve the original bytes in the private export. Never pass untrusted input to `unserialize()`. Use a reviewed data-only decoder and validate the resulting types before conversion.
 13. **Starting timers in the actor body.** The migration chain disallows side effects there. Arm them from a controller-only method and call it after every deploy.
 14. **Leaving `--default-persistent-actors` in `[moc] args` on moc 2.x.** Actors are persistent by default from moc 2.0.0 and the flag was removed, so the build fails. Keep it only on moc 1.x, where the `icp new` template sets it.
 15. **Replicated POST outcalls to email or payment APIs.** Every replica sends the request. Use an idempotency key or a non-replicated outcall (`https-outcalls`).

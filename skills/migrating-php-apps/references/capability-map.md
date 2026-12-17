@@ -12,7 +12,7 @@ Phase 2: every feature gets a row; no row means an owner decision, never a silen
 | RSS | Static `feed.xml`, `/feed/` redirect | E2E |
 | Forms (CF7, Gravity, Webform) | Validated update method, global rate limit (`canister-security`) | E2E |
 | Stored submissions (Flamingo) | Imported into the inbox; select values are arrays | E2E |
-| Staff area, `/wp-login.php` | Internet Identity, controller-managed `admins` (`internet-identity`) | E2E |
+| Staff area, `/wp-login.php` | Internet Identity, controller-managed `admins` (`user-sign-in`, `user-attributes`) | E2E |
 | Custom domain | `custom-domains`; apex needs ALIAS | E2E |
 | Multilingual, SEO | One path per language; titles, sitemap from the export | Export E2E |
 | Editing (`/wp-admin`) | Staff editor: Internet Identity plus update methods; rebuild on publish | Spec |

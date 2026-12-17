@@ -1,8 +1,8 @@
 # Platform Notes
 
-Where each platform keeps content, users, URLs, files and schedules, and the traps specific to it. Table and column names below are the platform defaults; confirm them against the actual install (prefixes, versions and plugins change them) before writing export queries.
+Verify table names, prefixes, columns, plugins and versions on the installed site before querying. Examples use defaults.
 
-Platform versions and historical checks in these notes are reported by the supplied source author. The scoped exporters below have been revised; component checks do not establish a new end-to-end CMS or plugin migration test. Confirm behavior against the actual installed versions and configuration.
+Version checks below are historical. The revised exporters still need end-to-end tests on the target CMS and plugins.
 
 ## Contents
 
@@ -18,9 +18,9 @@ Platform versions and historical checks in these notes are reported by the suppl
 
 ## Scoped export helpers
 
-The examples below capture selected content and identity data for review. They are not universal CMS exporters or evidence that plugins, permissions or live workflows have migrated. Run them on an owner-approved copy using the relevant CMS CLI. Rendering invokes installed plugin/module code; inspect that code and its side effects first.
+Run the CMS CLI on an approved copy. Rendering executes plugin and module code. Review side effects first. Snapshots cover selected data only. Test permissions and live workflows separately.
 
-Save this helper as `export-support.php` beside the exporter, in a private directory outside the web root. Set `MIGRATION_EXPORT_DIR` to an absolute, **new** directory on private storage (its parent must exist), and `MIGRATION_WEB_ROOTS` to every directory the web server publishes, including upload aliases, separated by `PATH_SEPARATOR` (`:` on Linux/macOS); one must contain the CMS root. The helper refuses output beneath them and writes a fresh 0700 directory with 0600 files. It cannot see web-server aliases: confirm no host serves the storage, and never deploy it as frontend assets.
+Save `export-support.php` beside each exporter outside the web root. Set `MIGRATION_EXPORT_DIR` to a new absolute path under an existing private directory. List every published root, including upload aliases and a parent or root of the CMS, in `MIGRATION_WEB_ROOTS`, separated by `PATH_SEPARATOR` (`:` on Unix). The helper rejects listed roots and creates a 0700 directory and 0600 files. Verify unlisted aliases cannot serve it. Never deploy exports.
 
 ```php
 <?php
@@ -77,23 +77,27 @@ function migration_jsonl(string $path, iterable $rows): void {
 }
 ```
 
-Requires PHP 8 or later. Treat a run as failed if it raises an error or leaves `.partial` files. Review all completed files, counts and approved IDs before importing; a completed JSONL file alone is not migration acceptance. The rows include extra metadata and arrays: adapt the converter field mapping, import DTOs, stored schema and frontend consumers before claiming those values are preserved.
+Use PHP 8+. Stop on errors or `.partial` files. Reconcile every file, count and approved ID. Map all required metadata and arrays through the converter, import types, storage and frontend.
 
 ## WordPress
 
-The supplied notes report checks on WordPress 7.1. The scoped exporter below has been revised; its PHP syntax check is not a new CMS or plugin compatibility test.
+Historical checks used WordPress 7.1.
 
 - **Prefix:** `$table_prefix` in `wp-config.php` (default `wp_`). Use the real prefix in every query.
-- **Content:** `wp_posts`. Filter `post_type IN ('post', 'page')` (plus any custom types the site uses) and `post_status = 'publish'`; `post_name` is the slug, `post_date_gmt` / `post_modified_gmt` are UTC. Rows with `post_type = 'revision'`, `'attachment'` or `'nav_menu_item'` are not pages.
-- **Rendered HTML:** render approved public content through WordPress while the old site runs: save the example as `wp-export.php` beside the helper and run `wp --path=/path/to/site eval-file /private/work/wp-export.php`. List approved page and post IDs in `MIGRATION_PUBLIC_POST_IDS`; optional `MIGRATION_USER_IDS` selects identity records. Set the private-output variables above. Review password, membership and plugin access rules when approving: the script rejects password-protected and unpublished posts but cannot infer every plugin's privacy rules.
+- **Content.** Select published `post`, `page` and approved custom types in `wp_posts`. Exclude revisions, attachments and menu items. Use `post_name` for slugs and `post_date_gmt` / `post_modified_gmt` for UTC.
+- **Rendered HTML.** Save `wp-export.php` beside the helper. Set the private paths, approved `MIGRATION_PUBLIC_POST_IDS` and optional `MIGRATION_USER_IDS`. Run `wp --path=/path/to/site eval-file /private/work/wp-export.php`. The script rejects protected and unpublished posts. Check membership and plugin rules separately.
+- **Separate approvals.** Leave `MIGRATION_PUBLIC_ATTACHMENT_IDS` (featured images) and `MIGRATION_MENU_IDS` empty or supply reviewed site-specific IDs separated by commas. Allow only approved scalar ACF names per post in `$fieldsByPost`. Even with empty lists, plugins can expose private fields and media. Inspect HTML, menu links, translations and metadata.
 
   ```php
   <?php
   require __DIR__ . '/export-support.php';
   $ids = migration_ids('MIGRATION_PUBLIC_POST_IDS'); $userIds = migration_ids('MIGRATION_USER_IDS', false);
+  $attachmentIds = migration_ids('MIGRATION_PUBLIC_ATTACHMENT_IDS', false);
+  $menuIds = migration_ids('MIGRATION_MENU_IDS', false);
+  $fieldsByPost = []; // Example after review: [12 => ['subtitle']]
   if (get_current_user_id() !== 0) throw new RuntimeException('Render public snapshots without a privileged --user.');
   $dir = migration_export_dir(ABSPATH);
-  $content = function () use ($ids) {
+  $content = function () use ($ids, $attachmentIds, $fieldsByPost) {
     foreach ($ids as $id) {
       $p = get_post($id);
       if (!$p || !in_array($p->post_type, ['page', 'post'], true) || $p->post_status !== 'publish' || $p->post_password !== '') {
@@ -112,6 +116,20 @@ The supplied notes report checks on WordPress 7.1. The scoped exporter below has
         if (!is_string($html) || ($isBuilder && trim($html) === '')) {
           throw new RuntimeException("Builder snapshot for post $id is empty; inspect it before export.");
         }
+        $fields = [];
+        foreach ($fieldsByPost[$id] ?? [] as $name) {
+          $field = function_exists('get_field_object') ? get_field_object($name, $id) : false;
+          if (!$field || !is_scalar($field['value'] ?? null)) {
+            throw new RuntimeException("Review missing or structured field $name on post $id.");
+          }
+          $fields[$name] = $field['value'];
+        }
+        $image = null;
+        if ($attachmentIds && in_array((int) get_post_thumbnail_id($id), $attachmentIds, true)) {
+          $img = get_the_post_thumbnail_url($id, 'large');
+          if (!$img) throw new RuntimeException("Missing approved image for post $id.");
+          $image = migration_route($img);
+        }
         yield ['legacyId' => $id, 'siteId' => get_current_blog_id(), 'siteUrl' => home_url('/'),
           'postType' => $p->post_type, 'url' => $url, 'route' => migration_route($url),
           'language' => function_exists('pll_get_post_language') ? pll_get_post_language($id) : null,
@@ -120,21 +138,25 @@ The supplied notes report checks on WordPress 7.1. The scoped exporter below has
           'updatedAt' => strtotime($p->post_modified_gmt . ' UTC'), 'authorLegacyId' => (int) $p->post_author,
           'summary' => ($p->post_excerpt ?? '') !== '' ? $p->post_excerpt : null,
           'publishedAt' => strtotime(($p->post_date_gmt ?? $p->post_modified_gmt) . ' UTC'),
-          'fields' => function_exists('get_fields') ? get_fields($id) : null,
+          'fields' => $fields ?: null,
           'seoRawTitle' => get_post_meta($id, '_yoast_wpseo_title', true),
           'seoRawDescription' => get_post_meta($id, '_yoast_wpseo_metadesc', true),
           'parentLegacyId' => (int) $p->post_parent ?: null, 'menuOrder' => (int) $p->menu_order,
-          'image' => ($img = get_the_post_thumbnail_url($id, 'large')) ? migration_route($img) : null,
+          'image' => $image,
           'categories' => array_map(fn($t) => ['name' => html_entity_decode($t->name, ENT_QUOTES | ENT_HTML5, 'UTF-8'), 'slug' => $t->slug], get_the_category($id)),
           'tags' => array_map(fn($t) => html_entity_decode($t->name, ENT_QUOTES | ENT_HTML5, 'UTF-8'), wp_get_post_tags($id))];
       } finally { wp_reset_postdata(); $GLOBALS['post'] = $previous; }
     }
   };
   migration_jsonl($dir . '/content.jsonl', $content());
-  $menus = function () { // titles arrive HTML-encoded (&#038;)
+  $menus = function () use ($menuIds) { // titles arrive HTML-encoded (&#038;)
     $host = parse_url(home_url('/'), PHP_URL_HOST);
-    foreach (wp_get_nav_menus() as $menu) {
-      foreach (wp_get_nav_menu_items($menu->term_id) ?: [] as $i) {
+    foreach ($menuIds as $id) {
+      $menu = wp_get_nav_menu_object($id);
+      if (!$menu) throw new RuntimeException("Missing approved menu $id.");
+      $items = wp_get_nav_menu_items($menu->term_id);
+      if (!is_array($items)) throw new RuntimeException("Cannot read menu $id.");
+      foreach ($items as $i) {
         $h = parse_url($i->url, PHP_URL_HOST);
         yield ['menu' => $menu->slug, 'itemId' => (int) $i->ID, 'parentItemId' => (int) $i->menu_item_parent ?: null,
           'order' => (int) $i->menu_order, 'title' => html_entity_decode($i->title, ENT_QUOTES | ENT_HTML5, 'UTF-8'),
@@ -156,34 +178,56 @@ The supplied notes report checks on WordPress 7.1. The scoped exporter below has
   migration_jsonl($dir . '/users.jsonl', $users()); // No passwords, tokens or inferred authorization.
   ```
 
-  This captures approved `page`/`post` snapshots (parent, menu order, featured image, categories, tags), every menu in `menus.jsonl` (rebuild navigation from it, not the page list), optional approved users, Polylang language and translation IDs, raw Yoast overrides and ACF values. Add a reviewed adapter for WPML or another provider; never infer language from the slug. Key records by site plus post ID and keep the full source URL, including query strings and trailing slashes. The converter **discards** unmapped fields: map them, and adapt schema, importer and frontend for arrays and ACF structures. Raw Yoast templates are not rendered SEO tags.
+  Rebuild navigation from reviewed `menus.jsonl`. Use Polylang language and translation IDs or a reviewed adapter for WPML or other providers. Never infer language from slugs. Key by site and post ID. Keep full URLs, queries and trailing slashes. Render raw Yoast templates. The converter discards unmapped fields.
 
-  CLI rendering does not recreate every URL, session, language or request context, nor collect enqueued styles and scripts: compare anonymous and signed-in browser journeys. Searching for shortcodes or `<form|wpcf7|woocommerce|admin-ajax|wp-json` is only a heuristic; no hits do not prove independence from PHP. Never publish private or personalized snapshots as public assets.
-- **Metadata and options:** `wp_postmeta` and `wp_options` often hold serialized PHP (`a:2:{s:3:"foo";...}`). Process an owner-approved copy in an isolated environment, never pass untrusted serialized input to `unserialize()`, preserve exact bytes and validate decoded types before converting to JSON.
+  Compare anonymous and signed-in journeys. CLI rendering can miss request context, styles and scripts. Shortcode and endpoint searches cannot rule out PHP dependencies. Keep personalized and private snapshots off public hosts.
+- **Metadata and options.** Preserve serialized bytes in `wp_postmeta` and `wp_options`. Isolate the approved copy, never `unserialize()` untrusted data and check types before JSON conversion.
 - **Taxonomies:** `wp_terms`, `wp_term_taxonomy`, `wp_term_relationships`.
-- **Form submissions (Flamingo):** each is a `flamingo_inbound` post, fields in postmeta `_field_<name>`. Export them so open requests survive, and import them into the inbox (`backend-example.md`). Select and checkbox values are **arrays**: a string cast writes `Array`, so join them. Run with `wp eval-file`; converter fields `id:nat kind:variant name:text email:text subject:text location:opt:text message:text createdAt:time handled:bool legacyId:opt:nat`; adapt field names to the site's forms:
+- **Form submissions (Flamingo).** Keep submissions private. List owner-approved site IDs in `MIGRATION_OPEN_SUBMISSION_IDS` and `MIGRATION_HANDLED_SUBMISSION_IDS` (comma-separated, omit empty lists). Resolve unknown statuses, adapt fields and verify multi-choice joins.
+
+  Save `flamingo-export.php` beside the helper. Set fresh private paths as above. Run `wp --path=/path/to/site eval-file /private/work/flamingo-export.php`. Reconcile IDs and handled state before inbox import (`backend-example.md`). Use `id:nat kind:variant name:text email:text subject:text location:opt:text message:text createdAt:time handled:bool legacyId:opt:nat`.
 
   ```php
   <?php
-  $out = fopen(__DIR__ . '/export/submissions.jsonl', 'w');
-  foreach (get_posts(['post_type' => 'flamingo_inbound', 'post_status' => 'any', 'numberposts' => -1]) as $p) {
-    $f = function ($k) use ($p) { $v = get_post_meta($p->ID, '_field_' . $k, true); return is_array($v) ? implode(', ', $v) : (string) $v; };
-    $report = $f('issue-type') !== '';
-    fwrite($out, json_encode(['id' => $p->ID, 'kind' => $report ? 'report' : 'contact', 'name' => $f('your-name'), 'email' => strtolower(trim($f('your-email'))),
-      'subject' => $report ? $f('issue-type') : $f('your-subject'), 'location' => $report ? $f('location') : null, 'message' => $f('your-message'),
-      'createdAt' => strtotime($p->post_date_gmt . ' UTC'), 'handled' => false, 'legacyId' => $p->ID], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . "\n");
+  require __DIR__ . '/export-support.php';
+  $open = migration_ids('MIGRATION_OPEN_SUBMISSION_IDS', false);
+  $handled = migration_ids('MIGRATION_HANDLED_SUBMISSION_IDS', false);
+  if ((!$open && !$handled) || array_intersect($open, $handled)) {
+    throw new RuntimeException('Select submissions and assign each ID exactly one state.');
   }
+  $dir = migration_export_dir(ABSPATH);
+  $submissions = function () use ($open, $handled) {
+    foreach (array_merge($open, $handled) as $id) {
+      $p = get_post($id);
+      if (!$p || $p->post_type !== 'flamingo_inbound' || !in_array($p->post_status, ['publish', 'private'], true)) {
+        throw new RuntimeException("Review missing or ineligible submission $id.");
+      }
+      $f = function ($key) use ($id) {
+        $value = get_post_meta($id, '_field_' . $key, true);
+        if (is_string($value)) return $value;
+        if (is_array($value) && count(array_filter($value, 'is_string')) === count($value)) return implode(', ', $value);
+        throw new RuntimeException("Review unexpected field $key on submission $id.");
+      };
+      $report = $f('issue-type') !== '';
+      $created = strtotime($p->post_date_gmt . ' UTC');
+      if ($created === false) throw new RuntimeException("Invalid submission date for $id.");
+      yield ['id' => $id, 'kind' => $report ? 'report' : 'contact', 'name' => $f('your-name'), 'email' => strtolower(trim($f('your-email'))),
+        'subject' => $report ? $f('issue-type') : $f('your-subject'), 'location' => $report ? $f('location') : null, 'message' => $f('your-message'),
+        'createdAt' => $created, 'handled' => in_array($id, $handled, true), 'legacyId' => $id];
+    }
+  };
+  migration_jsonl($dir . '/submissions.jsonl', $submissions());
   ```
-- **Users:** `wp_users` (`user_email`, `display_name`; never `user_pass`) and all roles/capabilities in `wp_usermeta`. Roles are exported as source data, not target permissions. Review custom roles, direct capabilities, multisite membership and super-admin status, then define target permissions and verified account linking.
-- **URLs:** inspect `permalink_structure` and export `get_permalink()` for each selected record. Preserve parent/date/category/language paths and the actual slash behavior. For a slash-ending route, `dist/afval/index.html` serves `/afval/`; for a slashless route, `dist/afval.html` serves `/afval`. Query-string links such as `/?p=123` can circulate even with pretty permalinks; map them explicitly (`old-urls.md`).
-- **Files:** `wp-content/uploads/YYYY/MM/`, including generated thumbnail sizes. Copy the ones still referenced into the static-site `dir` at the same paths so old image URLs keep working.
+- **Users.** Take `user_email` and `display_name` from `wp_users`, never `user_pass`. Check all `wp_usermeta` roles and capabilities, multisite membership and super-admin status. Define permissions and verified linking independently.
+- **URLs.** Check `permalink_structure` and each `get_permalink()`. Keep parent, date, category, language and slash behavior (`afval/index.html` for `/afval/`, `afval.html` for `/afval`). Map `/?p=123` too (`old-urls.md`).
+- **Files.** Copy approved public media and required sizes to original paths. Authorize gated downloads. Check external hosts separately. Featured image paths and queries omit hosts.
 - **Schedules:** WP-Cron (`wp cron event list`), triggered by page visits rather than the system cron.
-- **Plugins:** run `wp plugin list --status=active --skip-update-check --format=json`, then for `active-network`, `must-use` and `dropin`, and per in-scope multisite site with `--url=<site-url>`. Inspect custom theme functions too. Per capability, rebuild, replace, keep as an integration or retire with the owner's consent; record remaining PHP dependencies and agreed live workflow tests. Verify these starting points against the installed versions and configuration:
+- **Plugins.** Run `wp plugin list --status=active --skip-update-check --format=json` for each `--url=<site-url>`. Repeat for `active-network`, `must-use` and `dropin`. Inspect theme functions. Verify installed behavior. Record owner decisions to rebuild, replace, integrate or retire each feature, retained PHP and live tests.
   - *Contact Form 7:* forms are posts of type `wpcf7_contact_form` (fields in postmeta `_form`, recipients in `_mail`); the rendered `<form>` posts to `wp-json/contact-form-7`. Becomes a backend update method plus a page form; decide who receives the mail (`https-outcalls`).
   - *Yoast SEO:* raw per-page overrides in `_yoast_wpseo_title` and `_yoast_wpseo_metadesc` are exported above; canonical and social data may also use `wp_yoast_indexable`. Resolve templates/defaults and map required output into `<title>`, canonical, social and metadata tags; compare the original page head.
-  - *Advanced Custom Fields:* values in postmeta under the field name (repeaters as `name_0_sub`, `name_1_sub`, ...) with a `_name` key reference beside each; `get_fields()` returns them structured (exported above) when the field groups are in the database or theme code. Each field becomes a record field.
-  - *Elementor and other page builders:* builder structure may live in metadata such as `_elementor_data`, so `post_content` alone need not reproduce the page. The example calls Elementor's direct `get_builder_content` API: its `get_builder_content_for_display` wrapper returns empty for the current post. An empty builder snapshot stops the export for review. Compare full pages, assets, templates, conditions and live controls in the real request context; keep required styles or restyle deliberately.
-  - *WooCommerce:* products are posts of type `product` with postmeta `_price`, `_sku`, `_stock_status` and the `wc_product_meta_lookup` table; orders in the `wc_orders*` tables (or posts of type `shop_order` on older sites); customers are users. The shop, cart, checkout and account pages export empty or as JavaScript-dependent markup. Catalog and content can move; checkout, payments, tax and stock are the owner decision under Magento's heading below.
+  - *Advanced Custom Fields.* Values live in postmeta under the field name, with a `_name` key reference beside each. For repeaters, relationships or files, write a reviewed mapping that selects only approved subfields and referenced records. The example stops on structured values.
+  - *Elementor and other builders.* Pages may rely on metadata like `_elementor_data`. Use Elementor’s `get_builder_content` because the display wrapper can return empty for the current post. Stop on empty output. Compare actual pages, assets, styles, templates, conditions and controls.
+  - *WooCommerce.* Check `product` posts, `_price`, `_sku`, `_stock_status`, `wc_product_meta_lookup`, `wc_orders*` or legacy `shop_order` posts, and customer accounts. Shop, cart, checkout and account snapshots may depend on JavaScript or be empty. Agree on tax, stock, checkout and payments as for Magento.
   - *Polylang and WPML:* one post per language, linked by the `post_translations` taxonomy (Polylang) or the `icl_translations` table (WPML). Export the language and the links (the script does this for Polylang) and build one page per language at its own path.
   - *Wordfence, Akismet, caching and backup plugins:* identify the protections and operating duties they supply. Spam prevention, authorization, abuse handling, recovery and freshness may still be required. Replace, retain or retire each capability explicitly; removing PHP does not remove those responsibilities.
 
@@ -191,7 +235,9 @@ The supplied notes report checks on WordPress 7.1. The scoped exporter below has
 
 - **Layout:** Composer sites keep the web root in `web/` (or `docroot/`); the project root holds `composer.json`, `vendor/` and `config/`. The inventory script reports the web root. Run `drush` from the project root.
 - **Content:** `node_field_data` (`nid`, `type`, `langcode`, `title`, `status`, `created`, `changed` as Unix seconds); bodies in `node__body` (`entity_id`, `body_value`, `body_summary`, `body_format`); other fields in `node__field_<name>` tables. Multilingual sites have one row per `langcode`.
-- **Text formats:** `body_format` (`basic_html`, `full_html`, ...) determines output filters. `$node->body->processed` applies them but not a full page, Views, layout, access or editorial behavior. Tested end to end by `tests/test-drupal.sh`. Save it as `drupal-export.php` beside the [shared helper](#scoped-export-helpers), outside the web root, and run `drush php:script /private/work/drupal-export.php` from the project. Set the private-output variables and `MIGRATION_PUBLIC_NODE_TRANSLATIONS` to approved `node-id:langcode` pairs such as `16:en,16:fr`; optional `MIGRATION_USER_IDS` selects identity records. Approval covers module access rules and each translation; an export is not an access policy.
+- **Text formats and access.** Respect `body_format` filters. For each language check anonymous translation access and body access separately before reading processed content or summaries. Check every extra field, metadata and module rule.
+
+  Save `drupal-export.php` beside the [helper](#scoped-export-helpers). Set private paths, approved `MIGRATION_PUBLIC_NODE_TRANSLATIONS` (e.g. `16:en,16:fr`) and optional `MIGRATION_USER_IDS`. Run `drush php:script /private/work/drupal-export.php` on the approved copy. Test both allowed and denied translations.
 
   ```php
   <?php
@@ -217,7 +263,11 @@ The supplied notes report checks on WordPress 7.1. The scoped exporter below has
           if (!in_array($translation->bundle(), ['page', 'article'], true) || !$translation->isPublished()
               || !$translation->access('view', $anonymous)) throw new RuntimeException("Translation $key is not public.");
           $url = $translation->toUrl('canonical', ['absolute' => true, 'language' => $language])->toString();
-          $body = $translation->hasField('body') && !$translation->get('body')->isEmpty() ? $translation->get('body') : null;
+          $body = $translation->hasField('body') ? $translation->get('body') : null;
+          if ($body !== null && !$body->access('view', $anonymous)) {
+            throw new RuntimeException("Anonymous access denied to the body of translation $key.");
+          }
+          if ($body?->isEmpty()) $body = null;
           yield ['legacyId' => (int) $node->id(), 'sourceUuid' => $node->uuid(), 'language' => $langcode,
             'contentType' => $translation->bundle(), 'url' => $url, 'route' => migration_route($url),
             'alias' => $aliases->getAliasByPath('/node/' . $node->id(), $langcode),
@@ -247,18 +297,18 @@ The supplied notes report checks on WordPress 7.1. The scoped exporter below has
   Key translated records by node ID/UUID **and language**, or imports overwrite translations sharing a node ID. Preserve both aliases and language-aware canonical URLs; domain/prefix negotiation can make them differ. Adapt the converter, import schema and frontend to these rows, including custom fields where required. Anonymous rendering and entity access checks do not establish every module's output policy; test relevant contexts and exclude personalized output from public snapshots.
 
 - **Modules and custom code:** list enabled modules with `drush pm:list --type=module --status=enabled --format=json`; inspect contributed and custom modules, themes, controllers, services, hooks and event subscribers. Per capability and its dependencies, choose a rebuild, replacement, retained integration or approved retirement.
-- **Dynamic workflows:** inventory Views displays, filters and contextual arguments; form validation/submission, calculated fields, roles/permissions/access checks, revisions, moderation, translations and editorial publishing. Define owner-agreed live tests for allowed and denied actions and relevant user/route/language/filter contexts. Filtered body HTML alone does not preserve these behaviors.
-- **Raw SQL exports:** confirm the MySQL/MariaDB client's connection encoding before export; a wrong setting can corrupt Unicode. Where supported, pass explicit flags such as `drush sql:query --extra="--default-character-set=utf8mb4 --batch --raw" "SELECT ..."` and reconcile representative Unicode values. Consult the installed Drush version rather than assuming its defaults.
-- **URLs:** `path_alias` includes the internal path, alias and language. Preserve the observed route and actual slash behavior; generate reviewed language-aware redirects for circulating `/node/<nid>` links. Do not collapse different language aliases to one path.
-- **Users:** `users_field_data` (`uid`, `name`, `mail`; never `pass`); roles in `user__roles` (`entity_id`, `roles_target_id`), plus implicit roles. Preserve all assigned roles, then review permissions, user 1's special status, access modules and verified account linking explicitly. Do not infer target permissions from the first role.
-- **Files:** `file_managed` (`uri` such as `public://2026-10/report.pdf`) maps to `<web root>/sites/default/files/2026-10/report.pdf`. Copy only the files `file_managed` lists, never the whole directory: it also holds `config_<hash>/sync` (the site's configuration, with any secrets in it), `php/` (compiled templates) and aggregated `css/` and `js/`.
+- **Workflows.** Test allowed and denied journeys across users, routes, languages, Views filters and arguments. Cover forms, calculations, submission, permissions, revisions, translation, moderation and publishing with the owner.
+- **Raw SQL.** Check Drush and client encoding. Where supported use `drush sql:query --extra="--default-character-set=utf8mb4 --batch --raw" "SELECT ..."`. Reconcile Unicode samples.
+- **URLs.** Keep `path_alias` language, route and slash behavior. Redirect `/node/<nid>` per language. Keep distinct aliases.
+- **Users.** Use `users_field_data` (`uid`, `name`, `mail`, never `pass`) and all `user__roles` (`entity_id`, `roles_target_id`). Review implicit roles, user 1, access modules, permissions and verified linking.
+- **Files.** Copy only approved public `file_managed` entries (`public://` normally maps to `sites/default/files/`). Exclude private files, `config_<hash>/sync`, compiled PHP and generated CSS/JS.
 - **Tools:** `drush php:script` for exports through Drupal, `drush sql:query` for raw SQL (with the flags above), `drush cron` for scheduled work.
 
 ## Joomla 4 to 6
 
 Table and column names below were checked on Joomla 6.2.
 
-- **Prefix:** `$dbprefix` in `configuration.php` (often random, such as `abc12_`); the queries below write it as `#__`. Always pass `--default-character-set=utf8mb4` to the `mysql` client: a table filled through a client with the wrong character set holds double-encoded text (`RÃ©sidents` for `Résidents`), which the repair expression in `data-import.md` restores (tested on such a row).
+- **Prefix.** Substitute `$dbprefix` from `configuration.php` for `#__`. Use `mysql --default-character-set=utf8mb4`. For double encoding such as `RÃ©sidents`, see `data-import.md`.
 - **Content:** `#__content` (`id`, `title`, `alias`, `introtext`, `fulltext`, `state` where 1 is published, `catid`, `publish_up`, `modified`); categories in `#__categories` (`alias`, `path`).
 - **URLs:** `$sef` and `$sef_rewrite` in `configuration.php`. SEF URLs come from `#__menu` (`path`, and `link` such as `index.php?option=com_content&view=article&id=5`) plus article aliases. With `$sef_rewrite` off (the default) every public URL starts with `/index.php/`: add exact `_redirects` rules from `/index.php/<path>` to the new path. Non-SEF URLs are query strings on `/index.php` (mapping page). Carry `#__redirect_links` (`old_url`, `new_url`, `header` status code) over as rules.
 - **Users:** `#__users` (`name`, `username`, `email`; never `password`).
@@ -283,7 +333,7 @@ Checked on Laravel 13.
 - **Schema:** `database/migrations/` is the most reliable description of the tables; models in `app/Models/`.
 - **Views:** Blade templates in `resources/views/` become frontend components or pre-rendered pages.
 - **Auth:** the `users` table holds bcrypt hashes (not imported); Sanctum or Passport tokens do not carry over.
-- **Schedules and queues:** `php artisan schedule:list` (defined in `app/Console/Kernel.php` up to Laravel 10, `routes/console.php` from Laravel 11). The command needs the app's database connection, because the scheduler reads its cache store, so run it in the app's own environment. Queued jobs (`jobs` table or Redis) become timers or direct calls.
+- **Schedules and queues.** Run `php artisan schedule:list` in the app environment with required cache and database access. Check `app/Console/Kernel.php` through Laravel 10 and `routes/console.php` from 11. Map Redis or `jobs` queues to timers or calls.
 - **Files:** `storage/app/public/` (served through the `public/storage` link).
 - **Secrets:** `.env` names only.
 
