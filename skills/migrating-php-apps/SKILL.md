@@ -6,6 +6,8 @@ metadata:
   compatibility: "icp-cli >= 1.0.0, mops >= 3.0.0, moc >= 1.12.0, core >= 2.6.0, Node.js >= 22, Python 3; read access to the PHP source, a database export and the upload directories"
   title: "Migrating PHP Apps to Motoko"
   category: Core
+  summary: "Plan a PHP migration to Motoko, preserve URLs and data, and verify workflows before cutover."
+  keywords: "PHP, Motoko, WordPress, Drupal, MySQL, migration, Internet Computer"
 ---
 
 # Migrating PHP Apps to Motoko

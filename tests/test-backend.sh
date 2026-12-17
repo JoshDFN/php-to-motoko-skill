@@ -36,7 +36,28 @@ assert_contains "an anonymous import is refused" "$(call "$P" backend importPage
 assert_eq "no data changed" "$(counts "$P")" "$c"
 
 section "upgrade keeps the data"
+# Unchanged Wasm can be skipped by the CLI. Require observable new code
+# for both upgrade assertions, without changing application state.
+fixture_version() {
+  python3 - "$P/src/backend/main.mo" "$1" <<'PYVERSION'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+signature = "  public query func fixtureVersion() : async Nat"
+if sys.argv[2] == "1":
+    marker = "  let legacyUsers : Map.Map<Nat, Types.LegacyUser>;"
+    assert s.count(marker) == 1
+    s = s.replace(marker, marker + "\n" + signature + " { 1 };")
+else:
+    assert sys.argv[2] == "2" and s.count(signature + " { 1 };") == 1
+    s = s.replace(signature + " { 1 };", signature + " { 2 };")
+p.write_text(s)
+PYVERSION
+}
+fixture_version 1
 deploy "$P" backend --identity dev && assert_eq "counts after upgrade" "$(counts "$P")" "$c" || fail "upgrade"
+
+assert_eq "upgrade installed the new backend" "$(call "$P" backend fixtureVersion '()' --query | tr -d '() :nat\n')" "1"
 
 section "scheduled jobs (the timer snippet)"
 python3 - "$P" <<'PY'
@@ -65,7 +86,10 @@ call "$P" backend startJobs '()' >/dev/null; sleep 7; r1=$(call "$P" backend job
 [ "${r1:-0}" -ge 2 ] && ok "timer ran $r1 times in 7 s" || fail "timer did not run (runs=$r1)"
 call "$P" backend startJobs '()' >/dev/null; call "$P" backend startJobs '()' >/dev/null; sleep 6; r2=$(call "$P" backend jobRuns '()' --query | tr -d '() :nat\n')
 [ $((r2 - r1)) -le 4 ] && ok "re-arming does not stack timers (+$((r2 - r1)) in 6 s)" || fail "timers stacked (+$((r2 - r1)))"
-deploy "$P" backend; r3=$(call "$P" backend jobRuns '()' --query | tr -d '() :nat\n'); sleep 5; r4=$(call "$P" backend jobRuns '()' --query | tr -d '() :nat\n')
+fixture_version 2
+deploy "$P" backend
+assert_eq "timer probe installed new Wasm" "$(call "$P" backend fixtureVersion '()' --query | tr -d '() :nat\n')" "2"
+r3=$(call "$P" backend jobRuns '()' --query | tr -d '() :nat\n'); sleep 5; r4=$(call "$P" backend jobRuns '()' --query | tr -d '() :nat\n')
 assert_eq "timer stops at an upgrade until startJobs runs again" "$r4" "$r3"; [ "$r3" -ge "$r2" ] && ok "the stable run counter survived the upgrade" || fail "counter lost"
 
 section "post-go-live migration: add a field to Page, old batch files keep loading"

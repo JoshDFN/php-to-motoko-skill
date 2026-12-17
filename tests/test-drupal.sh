@@ -7,7 +7,15 @@ D="$WORK/drupal"; DR="$D/vendor/bin/drush"
 
 section "install Drupal and seed it"
 db_start && db_create drupal && ok "database ready" || fail "database"
-rm -rf "$D" && timeout 900 composer create-project drupal/recommended-project "$D" --quiet 2> "$WORK/composer-drupal.log" && (cd "$D" && timeout 600 composer require drush/drush --quiet 2>> "$WORK/composer-drupal.log") && ok "Drupal project created" || { fail "composer (see $WORK/composer-drupal.log)"; exit 1; }
+rm -rf "$D"
+if timeout 900 composer create-project drupal/recommended-project "$D" --no-progress > "$WORK/composer-drupal.log" 2>&1 &&
+   (cd "$D" && timeout 600 composer require drush/drush --with-all-dependencies --no-progress >> "$WORK/composer-drupal.log" 2>&1); then
+  ok "Drupal project created"
+else
+  fail "Composer could not install Drupal and Drush"
+  tail -35 "$WORK/composer-drupal.log" >&2
+  exit 1
+fi
 (cd "$D" && timeout 600 $DR site:install standard --db-url="mysql://drupal:drupal-pass@127.0.0.1/drupal" --site-name="Test" --account-name=admin --account-pass=admin-pass-123 -y > "$WORK/drush-install.log" 2>&1) && ok "Drupal $(cd "$D" && $DR status --field=drupal-version) installed" || { fail "site:install"; tail -5 "$WORK/drush-install.log"; }
 # Drupal 11.4 sets up content types through recipes, which Drush's installer skips
 for r in page_content_type article_content_type; do (cd "$D" && $DR recipe:apply "$D/web/core/recipes/$r" -y > "$WORK/recipe-$r.log" 2>&1) || true; done

@@ -342,7 +342,7 @@ Checked on Laravel 13.
 Checked on Symfony 7.4.
 
 - **Routes:** `php bin/console debug:router --format=json`; definitions in `config/routes*` and `#[Route]` attributes on controllers.
-- **Schema:** Doctrine entities in `src/Entity/`, migrations in `migrations/`.
+- **Schema.** Check `src/Entity/` and the Doctrine bundle’s `migrations_paths` (often `migrations/`). A fresh project may have no migration files yet.
 - **Views:** Twig templates in `templates/`.
 - **Background work:** Messenger handlers and the Scheduler component become timers or direct calls.
 

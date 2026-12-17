@@ -51,8 +51,12 @@ if command -v npm >/dev/null 2>&1; then
   R="$WORK/icskills"; [ -d "$R" ] || git clone -q --depth 1 https://github.com/dfinity/icskills "$R"
   rm -rf "$R/skills/migrating-php-apps" && cp -r "$SKILL" "$R/skills/migrating-php-apps" && cp "$ROOT/evaluations/migrating-php-apps.json" "$R/evaluations/"
   (cd "$R" && npm ci --no-audit --no-fund --loglevel=error >/dev/null 2>&1 || true)
-  out=$(cd "$R" && node scripts/check-project.js migrating-php-apps 2>&1 | tail -1)
-  assert_contains "check-project.js passes" "$out" "Project checks passed"
+  if out=$(cd "$R" && node scripts/check-project.js migrating-php-apps 2>&1); then
+    assert_contains "check-project.js passes" "$out" "Project checks passed for 1 skills"
+  else
+    printf '%s\n' "$out" >&2
+    fail "check-project.js"
+  fi
   if [ "${BUILD_SITE:-0}" = "1" ]; then
     (cd "$R" && npm run build > "$WORK/astro.log" 2>&1) && ok "skills site builds with the skill" || fail "skills site build (see $WORK/astro.log)"
   fi

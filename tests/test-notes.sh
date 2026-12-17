@@ -44,7 +44,24 @@ use Symfony\Component\Routing\Attribute\Route;
 class NewsController extends AbstractController { #[Route('/nieuws/{slug}', name: 'news_show')] public function show(string $slug): Response { return new Response($slug); } }
 EOF
 assert_contains "console debug:router --format=json lists routes" "$(cd symfony && php bin/console debug:router --format=json 2>/dev/null)" "news_show"
-for d in config/routes.yaml src/Entity migrations templates; do [ -e "symfony/$d" ] && ok "symfony: $d exists" || fail "symfony: $d missing"; done
+# Flex may leave the migration directory absent until Doctrine writes a class.
+# Generate one in the disposable project and verify its configured destination.
+(cd symfony && php bin/console doctrine:migrations:generate --no-interaction &&
+  php bin/console debug:config doctrine_migrations --format=json --resolve-env > "$WORK/doctrine.json" &&
+  python3 - "$WORK/doctrine.json" <<'PYDOCTRINE'
+import json, pathlib, sys
+config = json.loads(pathlib.Path(sys.argv[1]).read_text())
+paths = config.get("doctrine_migrations", config)["migrations_paths"]
+for directory in paths.values():
+    folder = pathlib.Path(directory.replace("%kernel.project_dir%", str(pathlib.Path.cwd())))
+    if any("extends AbstractMigration" in f.read_text() for f in folder.glob("Version*.php")):
+        print("Verified Doctrine migration directory:", folder)
+        break
+else:
+    raise SystemExit("No generated migration in the configured Doctrine paths")
+PYDOCTRINE
+) && ok "symfony: generated migration under migrations_paths" || fail "symfony: configured migration path"
+for d in config/routes.yaml src/Entity templates; do [ -e "symfony/$d" ] && ok "symfony: $d exists" || fail "symfony: $d missing"; done
 assert_contains "inventory detects Symfony" "$(cd symfony && bash "$inv" 2>/dev/null)" "Detected: \*\*Symfony\*\*"
 timeout 900 composer create-project codeigniter4/appstarter ci4 --quiet 2>"$WORK/c-ci4.log" && ok "CodeIgniter $(cd ci4 && php spark --version 2>/dev/null | grep -o 'v[0-9.]*' | head -1)" || fail "CodeIgniter install"
 assert_contains "spark routes lists routes" "$(cd ci4 && php spark routes 2>/dev/null)" "GET"
