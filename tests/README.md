@@ -9,7 +9,7 @@ The scripts check components using code **from the skill's own documentation**. 
 | `test-lint.sh` | every shell and PHP block is valid; `skill-validator` (the icskills CI tool) passes; the icskills project checks pass | shellcheck, php, node 22, npm 11, git |
 | `test-backend.sh` | the documented Motoko backend type-checks, deploys, imports the plain-PHP fixture, reconciles, is idempotent, refuses non-controllers, keeps data across upgrades, runs timers, and takes a post-go-live migration | icp-cli, mops |
 | `test-wordpress.sh` | a real WordPress site with the common plugins (Contact Form 7, Yoast, WooCommerce, ACF, Elementor, Polylang) goes through inventory, export, import and comes out at its old permalinks | php, MariaDB or MySQL, icp-cli, mops |
-| `test-drupal.sh` | a real Composer-layout Drupal site does the same, with alias paths and `/node/<nid>` redirects | php, composer, MariaDB or MySQL, icp-cli, mops |
+| `test-drupal.sh` | a Composer-layout Drupal 11 site with Drush 13 does the same, with alias paths and `/node/<nid>` redirects | php, composer, MariaDB or MySQL, icp-cli, mops |
 | `test-notes.sh` | the Joomla, Laravel, Symfony, CodeIgniter and Magento facts in the platform notes are true | php, composer, MariaDB or MySQL |
 
 Run one: `bash tests/test-backend.sh`. Run all: `bash tests/run-all.sh`. Work files go to `$WORK` (default `/tmp/mpa-tests`).

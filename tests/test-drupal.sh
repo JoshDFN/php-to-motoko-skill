@@ -8,8 +8,10 @@ D="$WORK/drupal"; DR="$D/vendor/bin/drush"
 section "install Drupal and seed it"
 db_start && db_create drupal && ok "database ready" || fail "database"
 rm -rf "$D"
-if timeout 900 composer create-project drupal/recommended-project "$D" --no-progress > "$WORK/composer-drupal.log" 2>&1 &&
-   (cd "$D" && timeout 600 composer require drush/drush --with-all-dependencies --no-progress >> "$WORK/composer-drupal.log" 2>&1); then
+# Test the latest compatible Drupal 11 and Drush 13 patches together.
+# The Drupal 12 skeleton selected Symfony 8, outside Drush 13's constraints.
+if timeout 900 composer create-project 'drupal/recommended-project:^11' "$D" --no-progress > "$WORK/composer-drupal.log" 2>&1 &&
+   (cd "$D" && timeout 600 composer require 'drush/drush:^13' --with-all-dependencies --no-progress >> "$WORK/composer-drupal.log" 2>&1); then
   ok "Drupal project created"
 else
   fail "Composer could not install Drupal and Drush"
